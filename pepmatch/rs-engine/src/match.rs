@@ -67,27 +67,30 @@ impl PepIndex {
         u64::from_le_bytes(self.mmap[pos..pos + 8].try_into().unwrap())
     }
 
-    fn resolve(&self, encoded_idx: u64) -> Option<&[u8]> {
-        let protein_number = (encoded_idx / PROTEIN_INDEX_MULTIPLIER) as usize;
-        let position = (encoded_idx % PROTEIN_INDEX_MULTIPLIER) as usize;
-        if protein_number == 0 || protein_number > self.num_proteins {
-            return None;
-        }
+    /// (start, end) of a protein within the concatenated sequences.
+    fn protein_bounds(&self, protein_number: usize) -> (usize, usize) {
         let base = self.protein_offset(protein_number) as usize;
-        // Bound the k-mer by THIS protein, not by the whole concatenated buffer: proteins
-        // are stored end to end, so a position past this one's last residue would silently
-        // read the next protein's sequence and report it as a hit here.
-        let protein_end = if protein_number < self.num_proteins {
+        let end = if protein_number < self.num_proteins {
             self.protein_offset(protein_number + 1) as usize
         } else {
             self.seq_len
         };
-        if position + self.k > protein_end - base {
+        (base, end)
+    }
+
+    /// The `len` residues of a protein from `position`, or None unless they all lie inside
+    /// THIS protein: proteins are stored end to end, so a window past this one's last residue
+    /// would silently read the next protein's sequence and report it as a hit here.
+    fn window(&self, protein_number: usize, position: usize, len: usize) -> Option<&[u8]> {
+        if protein_number == 0 || protein_number > self.num_proteins {
+            return None;
+        }
+        let (base, end) = self.protein_bounds(protein_number);
+        if position + len > end - base {
             return None;
         }
         let start = self.seq_offset + base + position;
-        let end = start + self.k;
-        Some(&self.mmap[start..end])
+        Some(&self.mmap[start..start + len])
     }
 
     /// The offset table entry for k-mer `i` points at
@@ -172,10 +175,6 @@ impl PepIndex {
     }
 }
 
-fn hamming(a: &[u8], b: &[u8]) -> usize {
-    a.iter().zip(b).filter(|(x, y)| x != y).count()
-}
-
 fn decoded_positions(bytes: &[u8]) -> impl Iterator<Item = u64> + '_ {
     bytes.chunks_exact(8).map(|chunk| {
         u64::from_le_bytes(chunk.try_into().unwrap())
@@ -221,170 +220,91 @@ fn exact_match(peptide: &str, k: usize, index: &PepIndex) -> Vec<u64> {
         .collect()
 }
 
-/// Verification helpers for the mismatch search: walk outward from a confirmed seed hit and
-/// accumulate mismatches, returning the sentinel 100 for "reject" (budget blown, or the
-/// alignment ran off a protein edge).
+/// The seed offsets of the full seeding: disjoint tiles when k divides the length, every
+/// offset otherwise.
+fn full_seed_offsets(len: usize, k: usize) -> impl Iterator<Item = usize> {
+    let step = if len % k == 0 { k } else { 1 };
+    (0..=len - k).step_by(step)
+}
+
+/// Mismatch search core, shared by the row and counts-only paths: calls
+/// `found(encoded start, mismatches, protein window)` once per distinct proteome window within
+/// `max_mismatches` of the peptide.
 ///
-/// The `_neighbors` pair compares whole k-mer tiles, usable only when k divides the peptide
-/// length; the `_residues` pair walks overlapping k-mers comparing the single residue each
-/// contributes, which is what handles the lengths tiles cannot partition.
-fn check_left_neighbors(
-    pep_bytes: &[u8], idx: usize, kmer_hit: u64, index: &PepIndex,
-    k: usize, max_mismatches: usize, mut mismatches: usize,
-) -> usize {
-    let mut i = 0;
-    while i < idx {
-        if mismatches > max_mismatches { return 100; }
-        let check_idx = (kmer_hit as i64 + i as i64 - idx as i64) as u64;
-        match index.resolve(check_idx) {
-            Some(kmer) => mismatches += hamming(kmer, &pep_bytes[i..i + k]),
-            None => return 100,
-        }
-        i += k;
+/// Seeding relies on the pigeonhole principle: within the mismatch budget at least one of the
+/// peptide's k-mers is exact, so every index hit is a candidate start. A peptide holding
+/// max_mismatches + 1 disjoint k-mers needs only that many seeds (the mismatches damage at
+/// most max_mismatches of them), so it looks up its rarest max_mismatches + 1 tiles, as indel
+/// search does. A shorter peptide has no such guarantee and keeps the full seeding, so what
+/// it finds is unchanged. A candidate is verified with one bounds lookup for its whole window
+/// and a plain comparison that stops once the budget is blown; a window that would run off
+/// its protein is rejected.
+fn for_each_mismatch_hit<'a>(
+    pep_bytes: &[u8],
+    k: usize,
+    max_mismatches: usize,
+    index: &'a PepIndex,
+    mut found: impl FnMut(u64, usize, &'a [u8]),
+) {
+    let peptide_len = pep_bytes.len();
+    if peptide_len < k {
+        return;
     }
-    mismatches
-}
+    let seeds: Vec<usize> = if peptide_len >= k * (max_mismatches + 1) {
+        rarest_pigeonhole_seeds(pep_bytes, k, max_mismatches, index).into_iter().map(|(_, idx)| idx).collect()
+    } else {
+        full_seed_offsets(peptide_len, k).collect()
+    };
+    let mut seen: HashSet<u64> = HashSet::new();
 
-fn check_right_neighbors(
-    pep_bytes: &[u8], idx: usize, kmer_hit: u64, index: &PepIndex,
-    k: usize, max_mismatches: usize, mut mismatches: usize,
-) -> usize {
-    let mut i = k + idx;
-    while i + k <= pep_bytes.len() {
-        if mismatches > max_mismatches { return 100; }
-        let check_idx = (kmer_hit as i64 + i as i64 - idx as i64) as u64;
-        match index.resolve(check_idx) {
-            Some(kmer) => mismatches += hamming(kmer, &pep_bytes[i..i + k]),
-            None => return 100,
-        }
-        i += k;
-    }
-    mismatches
-}
-
-fn check_left_residues(
-    pep_bytes: &[u8], idx: usize, kmer_hit: u64, index: &PepIndex,
-    max_mismatches: usize, mut mismatches: usize,
-) -> usize {
-    for i in 0..idx {
-        if mismatches > max_mismatches { return 100; }
-        let check_idx = (kmer_hit as i64 + i as i64 - idx as i64) as u64;
-        match index.resolve(check_idx) {
-            Some(kmer) => { if kmer[0] != pep_bytes[i] { mismatches += 1; } }
-            None => return 100,
-        }
-    }
-    mismatches
-}
-
-fn check_right_residues(
-    pep_bytes: &[u8], idx: usize, kmer_hit: u64, index: &PepIndex,
-    k: usize, max_mismatches: usize, mut mismatches: usize,
-) -> usize {
-    let num_kmers = pep_bytes.len() - k + 1;
-    for i in (idx + 1)..num_kmers {
-        if mismatches > max_mismatches { return 100; }
-        let check_idx = (kmer_hit as i64 + i as i64 - idx as i64) as u64;
-        match index.resolve(check_idx) {
-            Some(kmer) => { if kmer[k - 1] != pep_bytes[i + k - 1] { mismatches += 1; } }
-            None => return 100,
+    for idx in seeds {
+        let Some(positions) = index.lookup(&pep_bytes[idx..idx + k]) else { continue };
+        for kmer_hit in decoded_positions(positions) {
+            let position = (kmer_hit % PROTEIN_INDEX_MULTIPLIER) as usize;
+            if position < idx {
+                continue;
+            }
+            let protein_number = (kmer_hit / PROTEIN_INDEX_MULTIPLIER) as usize;
+            let Some(window) = index.window(protein_number, position - idx, peptide_len) else { continue };
+            let mut mismatches = 0;
+            for (a, b) in window.iter().zip(pep_bytes) {
+                if a != b {
+                    mismatches += 1;
+                    if mismatches > max_mismatches {
+                        break;
+                    }
+                }
+            }
+            if mismatches > max_mismatches {
+                continue;
+            }
+            // Several seeds in one peptide imply the same start; report it once.
+            let start = kmer_hit - idx as u64;
+            if seen.insert(start) {
+                found(start, mismatches, window);
+            }
         }
     }
-    mismatches
 }
 
 /// Mismatch search -> (matched sequence, mismatch count, encoded start) per hit.
 ///
-/// Seeding relies on the pigeonhole principle: within the mismatch budget at least one of the
-/// peptide's k-mers is exact, so every index hit is a candidate start, verified by extension.
+/// Rows keep the order of the full seeding, which found each hit from the first of its seeds
+/// that the hit contains exactly and, within a seed, in position order. Sorting on that pair
+/// gives the same rows in the same order whichever seeds were actually looked up.
 fn mismatch_match(peptide: &str, k: usize, max_mismatches: usize, index: &PepIndex) -> Vec<(String, usize, u64)> {
     let pep_bytes = peptide.as_bytes();
-    if pep_bytes.len() < k { return vec![]; }
-
-    let num_kmers = pep_bytes.len() - k + 1;
-    let peptide_len = pep_bytes.len();
-    let mut matches: Vec<(String, usize, u64)> = Vec::new();
-    let mut seen: HashSet<u64> = HashSet::new();
-
-    // k divides the length: disjoint tiles cover the peptide, so seeds step by k and
-    // verification compares whole tiles.
-    if peptide_len % k == 0 {
-        let mut idx = 0;
-        while idx < num_kmers {
-            let kmer = &pep_bytes[idx..idx + k];
-            if let Some(positions) = index.lookup(kmer) {
-                for kmer_hit in decoded_positions(positions) {
-                    let start = (kmer_hit as i64 - idx as i64) as u64;
-                    // Several seeds in one peptide imply the same start; keep one row each.
-                    if seen.contains(&start) { continue; }
-                    let mismatches = check_left_neighbors(pep_bytes, idx, kmer_hit, index, k, max_mismatches, 0);
-                    let mismatches = check_right_neighbors(pep_bytes, idx, kmer_hit, index, k, max_mismatches, mismatches);
-                    if mismatches <= max_mismatches {
-                        // Rebuild the database sequence tile by tile; a tile that fails to
-                        // resolve means the match would cross a protein boundary.
-                        let mut matched = Vec::with_capacity(peptide_len);
-                        let mut i = 0;
-                        let mut valid = true;
-                        while i < peptide_len {
-                            match index.resolve(start + i as u64) {
-                                Some(km) => matched.extend_from_slice(km),
-                                None => { valid = false; break; }
-                            }
-                            i += k;
-                        }
-                        if valid {
-                            seen.insert(start);
-                            matches.push((String::from_utf8(matched).unwrap_or_default(), mismatches, start));
-                        }
-                    }
-                }
-            }
-            idx += k;
-        }
-    } else {
-        // k does not divide the length, so tiles cannot partition the peptide: every offset
-        // is a seed and verification walks residue by residue.
-        for idx in 0..num_kmers {
-            let kmer = &pep_bytes[idx..idx + k];
-            if let Some(positions) = index.lookup(kmer) {
-                for kmer_hit in decoded_positions(positions) {
-                    let start = (kmer_hit as i64 - idx as i64) as u64;
-                    if seen.contains(&start) { continue; }
-                    let mismatches = check_left_residues(pep_bytes, idx, kmer_hit, index, max_mismatches, 0);
-                    let mismatches = check_right_residues(pep_bytes, idx, kmer_hit, index, k, max_mismatches, mismatches);
-                    if mismatches <= max_mismatches {
-                        let mut matched = Vec::with_capacity(peptide_len);
-                        let mut i = 0;
-                        let mut valid = true;
-                        while i < peptide_len {
-                            // Final tile would overrun the peptide, so step `back` residues
-                            // earlier and keep only the tail we still need.
-                            if i + k > peptide_len {
-                                let remaining = peptide_len - i;
-                                let back = k - remaining;
-                                match index.resolve(start + i as u64 - back as u64) {
-                                    Some(km) => matched.extend_from_slice(&km[back..]),
-                                    None => { valid = false; break; }
-                                }
-                            } else {
-                                match index.resolve(start + i as u64) {
-                                    Some(km) => matched.extend_from_slice(km),
-                                    None => { valid = false; break; }
-                                }
-                            }
-                            i += k;
-                        }
-                        if valid {
-                            seen.insert(start);
-                            matches.push((String::from_utf8(matched).unwrap_or_default(), mismatches, start));
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    matches
+    let mut hits: Vec<(usize, u64, usize, &[u8])> = Vec::new();
+    for_each_mismatch_hit(pep_bytes, k, max_mismatches, index, |start, mismatches, window| {
+        let first_seed = full_seed_offsets(pep_bytes.len(), k)
+            .find(|&idx| window[idx..idx + k] == pep_bytes[idx..idx + k])
+            .expect("a hit contains at least one seed of the full seeding");
+        hits.push((first_seed, start, mismatches, window));
+    });
+    hits.sort_unstable_by_key(|&(first_seed, start, _, _)| (first_seed, start));
+    hits.into_iter()
+        .map(|(_, start, mismatches, window)| (String::from_utf8(window.to_vec()).unwrap_or_default(), mismatches, start))
+        .collect()
 }
 
 struct HitRecord {
@@ -573,25 +493,41 @@ pub(crate) fn run_discontinuous(
     unzip_records(records)
 }
 
-fn metadata_columns(index: &PepIndex) -> MetaColumns {
+/// One row per protein in `wanted` (ascending, duplicates collapsed), or per protein in the
+/// index when `wanted` is None. A search passes only the proteins it hit, so the cost follows
+/// the hits rather than the proteome (82k proteins for human, most of which a search never
+/// touches). Duplicates are collapsed here because a repeated row would double every hit
+/// joined to it.
+fn metadata_columns(index: &PepIndex, wanted: Option<Vec<u32>>) -> Result<MetaColumns, String> {
     let n = index.num_proteins;
-    let mut pnum = Vec::with_capacity(n);
+    let proteins: Vec<u32> = match wanted {
+        Some(mut nums) => {
+            nums.sort_unstable();
+            nums.dedup();
+            if let Some(&bad) = nums.iter().find(|&&pn| pn == 0 || pn as usize > n) {
+                return Err(format!("protein number {bad} is not in this index (1..={n})"));
+            }
+            nums
+        }
+        None => (1..=n as u32).collect(),
+    };
+    let mut pnum = Vec::with_capacity(proteins.len());
     let mut f: [Vec<String>; 9] = Default::default();
     for v in f.iter_mut() {
-        v.reserve(n);
+        v.reserve(proteins.len());
     }
-    for pn in 1..=n {
-        pnum.push(pn as u32);
-        let m = index.get_metadata(pn);
+    for pn in proteins {
+        pnum.push(pn);
+        let m = index.get_metadata(pn as usize);
         for (i, field) in m.into_iter().enumerate() {
             f[i].push(field);
         }
     }
     let [a, b, c, d, e, g, h, i, j] = f;
-    (pnum, a, b, c, d, e, g, h, i, j)
+    Ok((pnum, a, b, c, d, e, g, h, i, j))
 }
 
-/// Seeds for indel search: the n+1 disjoint query tiles with the FEWEST proteome
+/// Seeds for indel and mismatch search: the n+1 disjoint query tiles with the FEWEST proteome
 /// occurrences. Only n+1 disjoint seeds are needed for complete recall (n edits damage at
 /// most n of them, so at least one survives any <=n-indel match and anchors it; extension
 /// then reconstructs the full alignment from that anchor). Any n+1 disjoint seeds satisfy
@@ -655,122 +591,124 @@ fn is_terminal_deletion(q_idx: isize, query_len: usize, p_idx: isize, protein_le
     false
 }
 
-/// Depth-first extension from a seed. Walks `direction` (+1 right, -1 left) consuming query
-/// and protein characters, and returns how many PROTEIN characters each surviving path
-/// consumed — that count is what turns into the matched substring's bounds.
-///
-/// `allow_del` / `allow_ins` mask the edit branches so a single alignment uses deletions
-/// OR insertions, never both. extend_bidirectional fixes the mask for a seed's two
-/// extensions, which is what stops a left-deletion mixing with a right-insertion.
-fn dfs(
-    query: &[u8],
-    q_idx: isize,
-    protein: &[u8],
-    p_idx: isize,
-    indels_left: usize,
+/// One extension walk from a seed: the query and protein, the direction (+1 right of the
+/// seed, -1 left), and the edit budget. `allow_del` / `allow_ins` mask the edit branches so
+/// a single alignment uses deletions OR insertions, never both. extend_bidirectional fixes
+/// the mask for a seed's two extensions, which is what stops a left-deletion mixing with a
+/// right-insertion.
+struct Walk<'a> {
+    query: &'a [u8],
+    protein: &'a [u8],
     direction: isize,
     allow_del: bool,
     allow_ins: bool,
-) -> Vec<usize> {
-    if (direction == 1 && q_idx >= query.len() as isize)
-        || (direction == -1 && q_idx < 0)
-    {
-        return vec![0];
-    }
+    max_edits: usize,
+}
 
-    let mut all_paths: Vec<usize> = Vec::new();
-    let query_len = query.len();
-    let protein_len = protein.len();
-
-    // Match branch: both pointers advance, consumes 1 protein char.
-    if p_idx >= 0
-        && (p_idx as usize) < protein_len
-        && query[q_idx as usize] == protein[p_idx as usize]
-    {
-        for consumed in dfs(
-            query, q_idx + direction, protein, p_idx + direction, indels_left, direction,
-            allow_del, allow_ins,
-        ) {
-            all_paths.push(consumed + 1);
+impl Walk<'_> {
+    /// Depth-first extension consuming query and protein characters. Each path that uses up
+    /// the query ends in (PROTEIN characters consumed, edits used); they are appended in match,
+    /// deletion, insertion order, each pair once. The consumed count is what turns into the
+    /// matched substring's bounds. The budget only decides whether an edit branch is open, so
+    /// one walk at the full budget lists, for any smaller budget b, exactly what a walk at b
+    /// would, in the same order: the entries with at most b edits.
+    fn dfs(&self, q_idx: isize, p_idx: isize, edits: usize, consumed: usize, paths: &mut Vec<(usize, usize)>) {
+        let query_len = self.query.len();
+        let protein_len = self.protein.len();
+        if (self.direction == 1 && q_idx >= query_len as isize) || (self.direction == -1 && q_idx < 0) {
+            // Within a pass the protein consumed follows from the edits (one fewer per deletion,
+            // one more per insertion), so a repeat could only re-emit its first copy's windows.
+            if !paths.contains(&(consumed, edits)) {
+                paths.push((consumed, edits));
+            }
+            return;
         }
-    }
+        let in_protein = p_idx >= 0 && (p_idx as usize) < protein_len;
 
-    if indels_left > 0 {
-        // Deletion branch: query pointer advances, protein stays, 0 protein chars consumed.
-        if allow_del && !is_terminal_deletion(q_idx, query_len, p_idx, protein_len) {
-            all_paths.extend(dfs(
-                query, q_idx + direction, protein, p_idx, indels_left - 1, direction,
-                allow_del, allow_ins,
-            ));
+        // Match branch: both pointers advance, consumes 1 protein char.
+        if in_protein && self.query[q_idx as usize] == self.protein[p_idx as usize] {
+            self.dfs(q_idx + self.direction, p_idx + self.direction, edits, consumed + 1, paths);
         }
-        // Insertion branch: protein pointer advances, query stays, 1 protein char consumed.
-        if allow_ins && p_idx >= 0 && (p_idx as usize) < protein_len {
-            for consumed in dfs(
-                query, q_idx, protein, p_idx + direction, indels_left - 1, direction,
-                allow_del, allow_ins,
-            ) {
-                all_paths.push(consumed + 1);
+
+        if edits < self.max_edits {
+            // Deletion branch: query pointer advances, protein stays, 0 protein chars consumed.
+            if self.allow_del && !is_terminal_deletion(q_idx, query_len, p_idx, protein_len) {
+                self.dfs(q_idx + self.direction, p_idx, edits + 1, consumed, paths);
+            }
+            // Insertion branch: protein pointer advances, query stays, 1 protein char consumed.
+            if self.allow_ins && in_protein {
+                self.dfs(q_idx, p_idx + self.direction, edits + 1, consumed + 1, paths);
             }
         }
     }
-
-    all_paths
 }
 
-fn extend_bidirectional(
+/// Lists one query's extensions reuse, so a candidate position allocates nothing.
+#[derive(Default)]
+struct ExtendBuffers {
+    right: Vec<(usize, usize)>,
+    left: Vec<(usize, usize)>,
+    windows: Vec<(usize, usize)>,
+}
+
+/// The protein windows (start, end) the seed at `p_hit_idx` extends to with at most
+/// `max_indels` edits, in discovery order and without repeats. They live in `buf`, so they
+/// are valid until the next call.
+fn extend_bidirectional<'b>(
     query: &[u8],
     q_seed_start: usize,
     p_hit_idx: usize,
     protein: &[u8],
     k: usize,
     max_indels: usize,
-) -> Vec<(usize, Vec<u8>)> {
-    let mut seen: HashSet<(usize, Vec<u8>)> = HashSet::new();
-    let mut results: Vec<(usize, Vec<u8>)> = Vec::new();
+    buf: &'b mut ExtendBuffers,
+) -> &'b [(usize, usize)] {
+    buf.windows.clear();
 
     // Two homogeneous passes: deletions-only, then insertions-only. Fixing the edit type
     // across BOTH extensions of the seed is what keeps an alignment homogeneous — masking
-    // per-side would still let a left-deletion pair with a right-insertion. `seen`
+    // per-side would still let a left-deletion pair with a right-insertion. The window list
     // collapses the exact match, which both passes find.
     for &(allow_del, allow_ins) in &[(true, false), (false, true)] {
+        let walk = |direction: isize| Walk { query, protein, direction, allow_del, allow_ins, max_edits: max_indels };
+        buf.right.clear();
+        walk(1).dfs((q_seed_start + k) as isize, (p_hit_idx + k) as isize, 0, 0, &mut buf.right);
+        // Most candidate positions fail here; with no right path there is nothing to pair.
+        if buf.right.is_empty() {
+            continue;
+        }
+        buf.left.clear();
+        walk(-1).dfs(q_seed_start as isize - 1, p_hit_idx as isize - 1, 0, 0, &mut buf.left);
+
+        // Every split of the budget: right paths with at most r_budget edits against left
+        // paths with at most the rest.
         for r_budget in 0..=max_indels {
             let l_budget = max_indels - r_budget;
-
-            let r_paths = dfs(
-                query, (q_seed_start + k) as isize, protein, (p_hit_idx + k) as isize,
-                r_budget, 1, allow_del, allow_ins,
-            );
-            let l_paths = dfs(
-                query, q_seed_start as isize - 1, protein, p_hit_idx as isize - 1,
-                l_budget, -1, allow_del, allow_ins,
-            );
-
-            for &r_consumed in &r_paths {
-                for &l_consumed in &l_paths {
-                    if l_consumed > p_hit_idx {
+            for &(r_consumed, r_edits) in &buf.right {
+                if r_edits > r_budget {
+                    continue;
+                }
+                for &(l_consumed, l_edits) in &buf.left {
+                    if l_edits > l_budget || l_consumed > p_hit_idx {
                         continue;
                     }
                     let start = p_hit_idx - l_consumed;
                     let end = p_hit_idx + k + r_consumed;
-                    if end > protein.len() {
+                    if end > protein.len() || buf.windows.contains(&(start, end)) {
                         continue;
                     }
-                    let matched = protein[start..end].to_vec();
-                    let key = (start, matched.clone());
-                    if !seen.contains(&key) {
-                        seen.insert(key);
-                        results.push((start, matched));
-                    }
+                    buf.windows.push((start, end));
                 }
             }
         }
     }
 
-    results
+    &buf.windows
 }
 
-/// Dedup is by (protein, start, matched) because different seeds reach the same alignment.
-/// The `mismatches` field carries the indel count here, reusing the column.
+/// Dedup is by (protein, start, end), i.e. (protein, start, matched), because different seeds
+/// reach the same alignment. The `mismatches` field carries the indel count here, reusing
+/// the column.
 fn indel_search_peptide(
     query_id: &str,
     peptide: &str,
@@ -786,8 +724,9 @@ fn indel_search_peptide(
     }
 
     let seeds = rarest_pigeonhole_seeds(pep_bytes, k, indels_allowed, index);
-    let mut seen: HashSet<(usize, usize, Vec<u8>)> = HashSet::new();
+    let mut seen: HashSet<(usize, usize, usize)> = HashSet::new();
     let mut records: Vec<HitRecord> = Vec::new();
+    let mut buf = ExtendBuffers::default();
 
     for (seed_bytes, q_seed_start) in &seeds {
         if let Some(hit_positions) = index.lookup(seed_bytes) {
@@ -806,27 +745,22 @@ fn indel_search_peptide(
                 };
                 let protein = &index.mmap[index.seq_offset + prot_base..index.seq_offset + prot_end];
 
-                for (true_start, matched) in
-                    extend_bidirectional(pep_bytes, *q_seed_start, local_p_idx, protein, k, indels_allowed)
+                for &(true_start, end) in
+                    extend_bidirectional(pep_bytes, *q_seed_start, local_p_idx, protein, k, indels_allowed, &mut buf)
                 {
-                    let dedup_key = (prot_num, true_start, matched.clone());
-                    if seen.contains(&dedup_key) {
+                    if !seen.insert((prot_num, true_start, end)) {
                         continue;
                     }
-                    seen.insert(dedup_key);
-
-                    let matched_str = String::from_utf8_lossy(&matched).into_owned();
-                    let n_indels = matched.len().abs_diff(peptide_len);
-
+                    let matched = &protein[true_start..end];
                     records.push(HitRecord {
                         query_id: query_id.to_string(),
                         query_seq: peptide.to_string(),
-                        matched: Some(matched_str),
+                        matched: Some(String::from_utf8_lossy(matched).into_owned()),
                         protein_num: Some(prot_num as u32),
-                        mismatches: Some(n_indels as i64),
+                        mismatches: Some(matched.len().abs_diff(peptide_len) as i64),
                         mutated: String::from("[]"),
                         idx_start: Some((true_start + 1) as i64),
-                        idx_end: Some((true_start + matched.len()) as i64),
+                        idx_end: Some(end as i64),
                     });
                 }
             }
@@ -859,9 +793,9 @@ pub(crate) fn run_indel(
     unzip_records(records)
 }
 
-pub(crate) fn run_metadata(pepidx_path: &str) -> MetaColumns {
+pub(crate) fn run_metadata(pepidx_path: &str, protein_nums: Option<Vec<u32>>) -> Result<MetaColumns, String> {
     let index = PepIndex::open(pepidx_path);
-    metadata_columns(&index)
+    metadata_columns(&index, protein_nums)
 }
 
 pub(crate) fn run(pepidx_path: &str, peptides: Vec<(String, String)>, k: usize, max_mismatches: usize) -> Columns {
@@ -879,74 +813,12 @@ pub(crate) fn run(pepidx_path: &str, peptides: Vec<(String, String)>, k: usize, 
 // hits, so memory scales with queries rather than hits. ──
 pub(crate) type CountColumns = (Vec<String>, Vec<String>, Vec<i64>, Vec<u64>);
 
-/// Tally accepted matches per mismatch level for one peptide, mirroring
-/// mismatch_match's dedup + validity walk exactly but without building the
-/// matched sequence, metadata, or any per-hit row.
+/// Tally accepted matches per mismatch level for one peptide: the same search as
+/// mismatch_match, through the same core, without building any per-hit row.
 fn mismatch_count(peptide: &str, k: usize, max_mismatches: usize, index: &PepIndex, counts: &mut [u64]) {
-    let pep_bytes = peptide.as_bytes();
-    if pep_bytes.len() < k { return; }
-
-    let num_kmers = pep_bytes.len() - k + 1;
-    let peptide_len = pep_bytes.len();
-    let mut seen: HashSet<u64> = HashSet::new();
-
-    if peptide_len % k == 0 {
-        let mut idx = 0;
-        while idx < num_kmers {
-            let kmer = &pep_bytes[idx..idx + k];
-            if let Some(positions) = index.lookup(kmer) {
-                for kmer_hit in decoded_positions(positions) {
-                    let start = (kmer_hit as i64 - idx as i64) as u64;
-                    if seen.contains(&start) { continue; }
-                    let mismatches = check_left_neighbors(pep_bytes, idx, kmer_hit, index, k, max_mismatches, 0);
-                    let mismatches = check_right_neighbors(pep_bytes, idx, kmer_hit, index, k, max_mismatches, mismatches);
-                    if mismatches <= max_mismatches {
-                        let mut i = 0;
-                        let mut valid = true;
-                        while i < peptide_len {
-                            if index.resolve(start + i as u64).is_none() { valid = false; break; }
-                            i += k;
-                        }
-                        if valid {
-                            seen.insert(start);
-                            counts[mismatches] += 1;
-                        }
-                    }
-                }
-            }
-            idx += k;
-        }
-    } else {
-        for idx in 0..num_kmers {
-            let kmer = &pep_bytes[idx..idx + k];
-            if let Some(positions) = index.lookup(kmer) {
-                for kmer_hit in decoded_positions(positions) {
-                    let start = (kmer_hit as i64 - idx as i64) as u64;
-                    if seen.contains(&start) { continue; }
-                    let mismatches = check_left_residues(pep_bytes, idx, kmer_hit, index, max_mismatches, 0);
-                    let mismatches = check_right_residues(pep_bytes, idx, kmer_hit, index, k, max_mismatches, mismatches);
-                    if mismatches <= max_mismatches {
-                        let mut i = 0;
-                        let mut valid = true;
-                        while i < peptide_len {
-                            if i + k > peptide_len {
-                                let remaining = peptide_len - i;
-                                let back = k - remaining;
-                                if index.resolve(start + i as u64 - back as u64).is_none() { valid = false; break; }
-                            } else if index.resolve(start + i as u64).is_none() {
-                                valid = false; break;
-                            }
-                            i += k;
-                        }
-                        if valid {
-                            seen.insert(start);
-                            counts[mismatches] += 1;
-                        }
-                    }
-                }
-            }
-        }
-    }
+    for_each_mismatch_hit(peptide.as_bytes(), k, max_mismatches, index, |_, mismatches, _| {
+        counts[mismatches] += 1;
+    });
 }
 
 fn count_peptide(query_id: &str, peptide: &str, k: usize, max_mismatches: usize, index: &PepIndex) -> Vec<(String, String, i64, u64)> {
